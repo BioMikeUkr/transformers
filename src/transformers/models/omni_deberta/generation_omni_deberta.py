@@ -53,6 +53,12 @@ class OmniDebertaGenerationConfig(GenerationConfig):
             (semi-autoregressive order); 0 for all of them.
         description_block_size (`int`, *optional*, defaults to 4):
             The same for sequences without audio (image descriptions), which read better with shorter blocks.
+        threshold (`float`, *optional*):
+            In sequences with audio, every open slot of the block whose probability reaches `threshold` is fixed in
+            the same pass as the `tokens_per_step` most confident ones, so confident stretches of a transcript take
+            one pass. `None` to fix exactly `tokens_per_step` slots per pass.
+        description_threshold (`float`, *optional*):
+            The same for sequences without audio.
         repetition_penalty (`float`, *optional*, defaults to 10.0):
             A candidate among the `num_candidates` best loses `log(repetition_penalty)` for every fixed neighbor that is
             the same token (distance 1) or, with a `tokenizer` given to `generate`, the same word ignoring case
@@ -83,6 +89,8 @@ class OmniDebertaGenerationConfig(GenerationConfig):
         self.tokens_per_step: int = kwargs.pop("tokens_per_step", 1)
         self.block_size: int = kwargs.pop("block_size", 16)
         self.description_block_size: int = kwargs.pop("description_block_size", 4)
+        self.threshold: float | None = kwargs.pop("threshold", None)
+        self.description_threshold: float | None = kwargs.pop("description_threshold", None)
         self.repetition_penalty: float = kwargs.pop("repetition_penalty", 10.0)
         self.repetition_window: int = kwargs.pop("repetition_window", 6)
         self.num_candidates: int = kwargs.pop("num_candidates", 64)
@@ -108,6 +116,10 @@ class OmniDebertaGenerationConfig(GenerationConfig):
         for name in ("block_size", "description_block_size"):
             if getattr(self, name) < 0:
                 raise ValueError(f"`{name}` must be >= 0, got {getattr(self, name)}")
+        for name in ("threshold", "description_threshold"):
+            value = getattr(self, name)
+            if value is not None and not 0 < value <= 1:
+                raise ValueError(f"`{name}` must be in (0, 1] or None, got {value}")
         if self.temperature < 0:
             raise ValueError(f"`temperature` must be >= 0, got {self.temperature}")
         if self.repetition_penalty < 1.0:
@@ -268,22 +280,7 @@ class OmniDebertaGenerationMixin:
                 input_features_mask=input_features_mask[batch_clips] if batch_clips else None,
             ).last_hidden_state
             num_passes += 1
-            still_live = []
-            for position, index in enumerate(live):
-                row = rows[index]
-                start, end = row["start"], len(row["ids"]) - 1
-                logits = self.lm_head(hidden[position, start:end]).float().to(device)
-                logits[:, banned] = torch.finfo(logits.dtype).min
-                if not clips[index]:  # [BLANK] is trained on transcripts only: in a description it cuts words out
-                    logits[:, blank_id] = torch.finfo(logits.dtype).min
-                self._step(row, logits, keys, generation_config, mask_id, blank_id, eos_id)
-                text = row["ids"][row["start"] : -1]
-                if mask_id not in text:
-                    continue
-                if generation_config.stop_at_eos and eos_id in text and mask_id not in text[: text.index(eos_id)]:
-                    continue
-                still_live.append(index)
-            live = still_live
+            live = self._pass(rows, live, hidden, clips, keys, banned, generation_config, mask_id, blank_id, eos_id)
 
         texts, scores = [], []
         for row in rows:
@@ -349,73 +346,103 @@ class OmniDebertaGenerationMixin:
             attention_mask[i, : len(row["ids"])] = 1
         return {"input_ids": input_ids, "attention_mask": attention_mask}
 
-    @staticmethod
-    def _step(row: dict, logits: torch.Tensor, keys, generation_config, mask_id: int, blank_id: int, eos_id: int):
-        """One pass for one sequence: fix (or remove) its most confident open slots."""
-        ids, start = row["ids"], row["start"]
-        text = ids[start:-1]
-        if generation_config.stop_at_eos:
+    def _pass(self, rows, live, hidden, clips, keys, banned, generation_config, mask_id, blank_id, eos_id) -> list:
+        """
+        One pass for all live sequences: fix (or remove) the most confident open slots of every sequence and return
+        the sequences still to finish. The word head and the choice of tokens run once for the open slots of the
+        current block of every sequence (no other slot can be fixed in this pass), with one copy to the host.
+        """
+        config, device = generation_config, banned.device
+        window = config.repetition_window if keys is not None else 1
+        distances = [d for d in range(-window, window + 1) if d]
+        penalize = config.repetition_penalty > 1
+        plan, flat, no_blank, no_eos, after_eos, neighbors = [], [], [], [], [], []
+        for position, index in enumerate(live):
+            row = rows[index]
+            ids, start = row["ids"], row["start"]
+            text = ids[start:-1]
+            open_slots = [i for i, token in enumerate(text) if token == mask_id]
+            block_size = config.block_size if row["audio"] else config.description_block_size
+            if block_size:
+                open_slots = open_slots[:block_size]
             # one end: [SEP] only after the last fixed word, nothing but [SEP] after the first fixed [SEP]
             words = [i for i, token in enumerate(text) if token not in (mask_id, eos_id)]
-            if words:
-                logits[: words[-1] + 1, eos_id] = torch.finfo(logits.dtype).min
-            if eos_id in text:
-                logits[text.index(eos_id) + 1 :, eos_id + 1 :] = torch.finfo(logits.dtype).min
-        raw = logits.argmax(-1).tolist()
-        best, best_prob = OmniDebertaGenerationMixin._choose(
-            ids, start, logits, keys[0] if keys else None, generation_config, mask_id, eos_id
-        )
-        open_slots = [i for i, token in enumerate(text) if token == mask_id]
-        block_size = generation_config.block_size if row["audio"] else generation_config.description_block_size
-        if block_size:
-            open_slots = open_slots[:block_size]
-        chosen = sorted(open_slots, key=lambda i: -best_prob[i])[: generation_config.tokens_per_step]
-        for i in sorted(chosen, reverse=True):
-            repeated = generation_config.drop_repeated_slots and OmniDebertaGenerationMixin._repeats(
-                ids, start + i, raw[i], keys[1] if keys else None, mask_id, eos_id
-            )
-            if best[i] == blank_id or repeated:
-                del ids[start + i], row["probs"][i]  # a slot too many: remove it
-            else:
-                ids[start + i], row["probs"][i] = best[i], best_prob[i]
+            last_word = words[-1] if words else -1
+            first_eos = text.index(eos_id) if eos_id in text else len(text)
+            plan.append((index, open_slots))
+            for i in open_slots:
+                flat.append(position * hidden.shape[1] + start + i)
+                no_blank.append(not clips[index])  # [BLANK] is trained on transcripts only
+                no_eos.append(config.stop_at_eos and i <= last_word)
+                after_eos.append(config.stop_at_eos and i > first_eos)
+                if penalize:
+                    slot = start + i
+                    neighbors.append([ids[slot + d] if 0 <= slot + d < len(ids) else -1 for d in distances])
 
-    @staticmethod
-    def _choose(ids, start, logits, keys, generation_config, mask_id, eos_id):
-        """Best token per slot and its probability, after the repetition penalty."""
+        states = hidden.reshape(-1, hidden.shape[-1])[torch.tensor(flat, device=hidden.device)]
+        logits = self.lm_head(states).float().to(device)
+        lowest = torch.finfo(logits.dtype).min
+        logits[:, banned] = lowest
+        logits[torch.tensor(no_blank, device=device), blank_id] = lowest
+        logits[torch.tensor(no_eos, device=device), eos_id] = lowest
+        logits[torch.tensor(after_eos, device=device), eos_id + 1 :] = lowest
+        raw = logits.argmax(-1)
         log_probs = torch.log_softmax(logits, -1)
-        penalty, temperature = generation_config.repetition_penalty, generation_config.temperature
-        if penalty <= 1 and temperature <= 0:
-            best = log_probs.max(-1)
-            return best.indices.tolist(), best.values.exp().tolist()
-        values, tokens = log_probs.topk(generation_config.num_candidates, -1)
-        if penalty <= 1:
-            return OmniDebertaGenerationMixin._pick(values, tokens, temperature)
-        full = torch.tensor(ids, device=logits.device)
-        slots = torch.arange(logits.shape[0], device=logits.device) + start
-        window = generation_config.repetition_window if keys is not None else 1
-        for distance in [d for d in range(-window, window + 1) if d]:
-            neighbor = slots + distance
-            token = full[neighbor.clamp(0, len(ids) - 1)]
-            fixed = (neighbor >= 0) & (neighbor < len(ids)) & (token != mask_id) & (token > eos_id)
-            same = torch.zeros_like(tokens, dtype=torch.bool)
-            if keys is not None:
-                key = keys[token][:, None]
-                same = (key >= 0) & (keys[tokens] == key)
-            if abs(distance) == 1:
-                same |= tokens == token[:, None]
-            values = values - math.log(penalty) * (same & fixed[:, None])
-        return OmniDebertaGenerationMixin._pick(values, tokens, temperature)
-
-    @staticmethod
-    def _pick(values: torch.Tensor, tokens: torch.Tensor, temperature: float) -> tuple[list[int], list[float]]:
-        """The best candidate of every slot, or one sampled with `temperature`; with its probability."""
-        if temperature > 0:
-            index = torch.multinomial(torch.softmax(values / temperature, -1), 1)[:, 0]
+        if not penalize and config.temperature <= 0:
+            log_prob, best = log_probs.max(-1)
         else:
-            index = values.argmax(-1)
-        token = tokens.gather(1, index[:, None])[:, 0]
-        prob = values.gather(1, index[:, None])[:, 0].exp()
-        return token.tolist(), prob.tolist()
+            values, tokens = log_probs.topk(config.num_candidates, -1)
+            if penalize:
+                # a candidate loses log(penalty) for every fixed neighbor that is the same token (distance 1) or,
+                # with word keys, the same word
+                neighbor = torch.tensor(neighbors, device=device)
+                fixed = (neighbor >= 0) & (neighbor != mask_id) & (neighbor > eos_id)
+                for j, distance in enumerate(distances):
+                    token = neighbor[:, j]
+                    same = torch.zeros_like(tokens, dtype=torch.bool)
+                    if keys is not None:
+                        key = keys[0][token.clamp(min=0)][:, None]
+                        same = (key >= 0) & (keys[0][tokens] == key)
+                    if abs(distance) == 1:
+                        same |= tokens == token[:, None]
+                    values = values - math.log(config.repetition_penalty) * (same & fixed[:, j, None])
+            if config.temperature > 0:
+                pick = torch.multinomial(torch.softmax(values / config.temperature, -1), 1)
+            else:
+                pick = values.argmax(-1, keepdim=True)
+            best, log_prob = tokens.gather(1, pick)[:, 0], values.gather(1, pick)[:, 0]
+        raw, best, prob = raw.tolist(), best.tolist(), log_prob.exp().tolist()
+
+        still_live, offset = [], 0
+        repeat_keys = keys[1] if keys is not None else None
+        for index, open_slots in plan:
+            row = rows[index]
+            ids, start = row["ids"], row["start"]
+            count = len(open_slots)
+            slot_raw, slot_best, slot_prob = (
+                dict(zip(open_slots, column[offset : offset + count])) for column in (raw, best, prob)
+            )
+            offset += count
+            ranked = sorted(open_slots, key=lambda i: -slot_prob[i])
+            chosen = ranked[: config.tokens_per_step]
+            threshold = config.threshold if row["audio"] else config.description_threshold
+            if threshold is not None:
+                chosen += [i for i in ranked[config.tokens_per_step :] if slot_prob[i] >= threshold]
+            for i in sorted(chosen, reverse=True):
+                repeated = config.drop_repeated_slots and self._repeats(
+                    ids, start + i, slot_raw[i], repeat_keys, mask_id, eos_id
+                )
+                if slot_best[i] == blank_id or repeated:
+                    del ids[start + i], row["probs"][i]  # a slot too many: remove it
+                else:
+                    ids[start + i], row["probs"][i] = slot_best[i], slot_prob[i]
+            text = ids[start:-1]
+            if mask_id not in text:
+                continue
+            if config.stop_at_eos and eos_id in text and mask_id not in text[: text.index(eos_id)]:
+                continue
+            still_live.append(index)
+        return still_live
 
     @staticmethod
     def _repeats(ids, position, token, keys, mask_id, eos_id) -> bool:
