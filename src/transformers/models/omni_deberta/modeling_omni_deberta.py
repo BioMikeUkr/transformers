@@ -463,8 +463,10 @@ class OmniDebertaLayer(GradientCheckpointingLayer):
         super().__init__()
         self.attention = OmniDebertaAttention(config)
         # the feed-forward block, or with `modal_experts` the text expert
-        self.intermediate = OmniDebertaIntermediate(config)
-        self.output = OmniDebertaOutput(config)
+        # CODEPATH: a model built for images or speech alone (`config.modalities` without "text") has no text expert.
+        text = "text" in config.modalities or not config.modal_experts
+        self.intermediate = OmniDebertaIntermediate(config) if text else None
+        self.output = OmniDebertaOutput(config) if text else None
         # CODEPATH: stage-1 checkpoints have one feed-forward block, the released ones one expert per modality.
         if config.modal_experts:
             self.image_intermediate = OmniDebertaIntermediate(config) if "image" in config.modalities else None
@@ -476,7 +478,8 @@ class OmniDebertaLayer(GradientCheckpointingLayer):
         """`(intermediate, output)` of the text, image and audio experts (None for a modality not built)."""
         image = (self.image_intermediate, self.image_output) if self.image_intermediate is not None else None
         audio = (self.audio_intermediate, self.audio_output) if self.audio_intermediate is not None else None
-        return [(self.intermediate, self.output), image, audio]
+        text = (self.intermediate, self.output) if self.intermediate is not None else None
+        return [text, image, audio]
 
     def forward(
         self,
@@ -618,6 +621,7 @@ class OmniDebertaPreTrainedModel(PreTrainedModel):
         r"^model\.pooler\.",
         r"embeddings\.(image|audio)_stem\.",
         r"\.(image|audio)_(intermediate|output)\.",
+        r"encoder\.layer\.\d+\.(intermediate|output)\.",
     ]
 
     def __init__(self, config: OmniDebertaConfig, *inputs, **kwargs):
@@ -742,6 +746,8 @@ class OmniDebertaModel(OmniDebertaPreTrainedModel):
             positions_2d = self.get_positions_2d(modality_ids)
         # CODEPATH: stage-1 checkpoints have one feed-forward block, the released ones one expert per modality.
         routing = self.get_expert_routing(input_ids, modality_ids) if self.config.modal_experts else None
+        if routing is not None and routing.counts[TEXT] and "text" not in self.config.modalities:
+            raise ValueError("This model is built without the text modality (`config.modalities`), it reads no text.")
         mask = create_bidirectional_mask(
             config=self.config, inputs_embeds=hidden_states, attention_mask=attention_mask
         )

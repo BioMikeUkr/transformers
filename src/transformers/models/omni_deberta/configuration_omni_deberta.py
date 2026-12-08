@@ -85,7 +85,8 @@ class OmniDebertaConfig(PreTrainedConfig):
         Weight of the box loss in the segmentation loss.
     modalities (`list[str]`, *optional*, defaults to `["text", "image", "audio"]`):
         Modalities the model is built for. Without `"image"` / `"audio"` the model has no stem and no expert for
-        it, and loading skips those weights.
+        it, and loading skips those weights. Without `"text"` (with `modal_experts`) the model has no text expert
+        and encodes images or clips alone, whose special tokens go to the expert of their medium.
     mask_token_id (`int`, *optional*, defaults to 128000):
         Id of `[MASK]`.
     boi_token_id (`int`, *optional*, defaults to 128001):
@@ -189,8 +190,10 @@ class OmniDebertaConfig(PreTrainedConfig):
                 f"hidden_size ({self.hidden_size}) must be a multiple of num_attention_heads "
                 f"({self.num_attention_heads})"
             )
-        if "text" not in self.modalities:
-            raise ValueError(f"modalities must include 'text', got {self.modalities}")
+        if not self.modalities:
+            raise ValueError("modalities must name at least one of 'text', 'image' and 'audio'")
+        if "text" not in self.modalities and not self.modal_experts:
+            raise ValueError(f"a model without modal experts needs the text modality, got {self.modalities}")
         if not set(self.pos_att_type) <= {"c2p", "p2c"}:
             raise ValueError(f"pos_att_type must be among 'c2p' and 'p2c', got {self.pos_att_type}")
         if self.relative_2d_layers and self.relative_2d_stride < self.image_size // self.patch_size:

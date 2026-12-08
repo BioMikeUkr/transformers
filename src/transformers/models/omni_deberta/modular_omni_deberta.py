@@ -117,7 +117,8 @@ class OmniDebertaConfig(PreTrainedConfig):
         Weight of the box loss in the segmentation loss.
     modalities (`list[str]`, *optional*, defaults to `["text", "image", "audio"]`):
         Modalities the model is built for. Without `"image"` / `"audio"` the model has no stem and no expert for
-        it, and loading skips those weights.
+        it, and loading skips those weights. Without `"text"` (with `modal_experts`) the model has no text expert
+        and encodes images or clips alone, whose special tokens go to the expert of their medium.
     mask_token_id (`int`, *optional*, defaults to 128000):
         Id of `[MASK]`.
     boi_token_id (`int`, *optional*, defaults to 128001):
@@ -221,8 +222,10 @@ class OmniDebertaConfig(PreTrainedConfig):
                 f"hidden_size ({self.hidden_size}) must be a multiple of num_attention_heads "
                 f"({self.num_attention_heads})"
             )
-        if "text" not in self.modalities:
-            raise ValueError(f"modalities must include 'text', got {self.modalities}")
+        if not self.modalities:
+            raise ValueError("modalities must name at least one of 'text', 'image' and 'audio'")
+        if "text" not in self.modalities and not self.modal_experts:
+            raise ValueError(f"a model without modal experts needs the text modality, got {self.modalities}")
         if not set(self.pos_att_type) <= {"c2p", "p2c"}:
             raise ValueError(f"pos_att_type must be among 'c2p' and 'p2c', got {self.pos_att_type}")
         if self.relative_2d_layers and self.relative_2d_stride < self.image_size // self.patch_size:
@@ -583,8 +586,10 @@ class OmniDebertaLayer(GradientCheckpointingLayer):
         super().__init__()
         self.attention = OmniDebertaAttention(config)
         # the feed-forward block, or with `modal_experts` the text expert
-        self.intermediate = OmniDebertaIntermediate(config)
-        self.output = OmniDebertaOutput(config)
+        # CODEPATH: a model built for images or speech alone (`config.modalities` without "text") has no text expert.
+        text = "text" in config.modalities or not config.modal_experts
+        self.intermediate = OmniDebertaIntermediate(config) if text else None
+        self.output = OmniDebertaOutput(config) if text else None
         # CODEPATH: stage-1 checkpoints have one feed-forward block, the released ones one expert per modality.
         if config.modal_experts:
             self.image_intermediate = OmniDebertaIntermediate(config) if "image" in config.modalities else None
@@ -596,7 +601,8 @@ class OmniDebertaLayer(GradientCheckpointingLayer):
         """`(intermediate, output)` of the text, image and audio experts (None for a modality not built)."""
         image = (self.image_intermediate, self.image_output) if self.image_intermediate is not None else None
         audio = (self.audio_intermediate, self.audio_output) if self.audio_intermediate is not None else None
-        return [(self.intermediate, self.output), image, audio]
+        text = (self.intermediate, self.output) if self.intermediate is not None else None
+        return [text, image, audio]
 
     def forward(
         self,
@@ -715,6 +721,7 @@ class OmniDebertaPreTrainedModel(PreTrainedModel):
         r"^model\.pooler\.",
         r"embeddings\.(image|audio)_stem\.",
         r"\.(image|audio)_(intermediate|output)\.",
+        r"encoder\.layer\.\d+\.(intermediate|output)\.",
     ]
 
     def __init__(self, config: OmniDebertaConfig, *inputs, **kwargs):
@@ -835,6 +842,8 @@ class OmniDebertaModel(OmniDebertaPreTrainedModel):
             positions_2d = self.get_positions_2d(modality_ids)
         # CODEPATH: stage-1 checkpoints have one feed-forward block, the released ones one expert per modality.
         routing = self.get_expert_routing(input_ids, modality_ids) if self.config.modal_experts else None
+        if routing is not None and routing.counts[TEXT] and "text" not in self.config.modalities:
+            raise ValueError("This model is built without the text modality (`config.modalities`), it reads no text.")
         mask = create_bidirectional_mask(
             config=self.config, inputs_embeds=hidden_states, attention_mask=attention_mask
         )
